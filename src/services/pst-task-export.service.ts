@@ -1,33 +1,19 @@
-import { PSTFile, PSTFolder, PSTTask } from 'pst-extractor';
+// src/services/pst-task-export.service.ts
 import * as fs from 'fs';
 import * as path from 'path';
+import { PSTFile, PSTFolder, PSTTask } from 'pst-extractor';
 import { PstTaskDto } from '../dto/pst-task.dto';
 import { PstUtils } from '../utils/pst.utils';
 
+// New imports
+import AttachmentService, { AttachmentMeta } from '../attachments/AttachmentService';
+import RtfService from '../rtf/RtfService';
+
 export interface PstTaskExportOptions {
-  /**
-   * Only export tasks with titles starting with this prefix
-   */
   titlePrefix?: string;
-
-  /**
-   * Skip tasks with empty titles
-   */
   skipEmptyTitles?: boolean;
-
-  /**
-   * Dry run - don't actually export, just show what would be exported
-   */
   dryRun?: boolean;
-
-  /**
-   * Maximum number of tasks to process (for testing)
-   */
   maxTasks?: number;
-
-  /**
-   * Enable verbose logging
-   */
   verbose?: boolean;
 }
 
@@ -44,19 +30,23 @@ export interface PstTaskExportResult {
 export class PstTaskExportService {
   private verbose: boolean = false;
   private currentPstFilePath: string = '';
+  // New service instances
+  private rtfService: RtfService;
+  private attachmentService: AttachmentService;
 
-  /**
-   * Exports tasks from a PST file based on the provided options
-   * @param pstFilePath - Path to the PST file
-   * @param options - Configuration options for exporting tasks
-   * @returns Promise that resolves to the result of the operation
-   */
+  constructor() {
+    // Initialize services with default dirs
+    this.rtfService = new RtfService('./tmp');
+    // Attachments will be saved under ./data by default; saveTask composes final subfolders
+    this.attachmentService = new AttachmentService(path.join(process.cwd(), 'data'));
+  }
+
   async exportTasksFromPst(
     pstFilePath: string,
     options: PstTaskExportOptions
   ): Promise<PstTaskExportResult> {
     this.verbose = options.verbose || false;
-    
+
     const result: PstTaskExportResult = {
       success: false,
       totalTasksProcessed: 0,
@@ -80,12 +70,12 @@ export class PstTaskExportService {
 
       this.log(`📥 Starting PST processing with file: ${pstFilePath}`);
       this.currentPstFilePath = pstFilePath;
-      
+
       // Clean up existing output folder for this PST file
       if (!options.dryRun) {
         await this.cleanupOutputFolder();
       }
-      
+
       if (options.dryRun) {
         this.log('🔍 DRY RUN MODE - No tasks will be actually exported');
       }
@@ -99,11 +89,11 @@ export class PstTaskExportService {
       // Process the root folder recursively
       const rootFolder = pstFile.getRootFolder();
       const folderPath: string[] = [];
-      
+
       await this.processFolderRecursively(
-        rootFolder, 
-        folderPath, 
-        result, 
+        rootFolder,
+        folderPath,
+        result,
         options
       );
 
@@ -135,10 +125,6 @@ export class PstTaskExportService {
     return result;
   }
 
-  /**
-   * Logs the current configuration options
-   * @param options - The options to log
-   */
   private logOptions(options: PstTaskExportOptions): void {
     if (!options.verbose) {
       return;
@@ -165,9 +151,6 @@ export class PstTaskExportService {
     console.error(`❌ ${message}`);
   }
 
-  /**
-   * Recursively processes folders to find tasks
-   */
   private async processFolderRecursively(
     folder: PSTFolder,
     currentPath: string[],
@@ -176,7 +159,7 @@ export class PstTaskExportService {
   ): Promise<void> {
     try {
       result.foldersProcessed++;
-      
+
       // Add current folder to path (skip root folder which has no display name)
       const folderName = folder.displayName;
       if (folderName) {
@@ -195,7 +178,7 @@ export class PstTaskExportService {
           if (options.maxTasks && result.totalTasksProcessed >= options.maxTasks) {
             return;
           }
-          
+
           await this.processFolderRecursively(childFolder, currentPath, result, options);
         }
       }
@@ -208,9 +191,6 @@ export class PstTaskExportService {
     }
   }
 
-  /**
-   * Processes all tasks in a given folder
-   */
   private async processTasksInFolder(
     folder: PSTFolder,
     folderPath: string[],
@@ -223,7 +203,7 @@ export class PstTaskExportService {
 
     try {
       let task: PSTTask | null = folder.getNextChild();
-      
+
       while (task != null) {
         try {
           // Only process if it's actually a task
@@ -256,7 +236,7 @@ export class PstTaskExportService {
           this.error(errorMessage);
           result.errors.push(errorMessage);
           result.totalErrors++;
-          
+
           // Continue with next task
           try {
             task = folder.getNextChild();
@@ -275,9 +255,6 @@ export class PstTaskExportService {
     }
   }
 
-  /**
-   * Processes a single task and exports it
-   */
   private async processSingleTask(
     pstTask: PSTTask,
     folderPath: string[],
@@ -286,7 +263,7 @@ export class PstTaskExportService {
   ): Promise<void> {
     try {
       // Extract task data
-      const pstTaskDto = this.extractTaskData(pstTask, folderPath);
+      const pstTaskDto = await this.extractTaskData(pstTask, folderPath);
 
       this.debug(`Exporting task: ${pstTaskDto.title}`);
 
@@ -308,23 +285,22 @@ export class PstTaskExportService {
 
   /**
    * Extracts task data from PST task object
+   * This function now extracts RTF body posts (converted to HTML) and collects attachments (raw)
    */
-  private extractTaskData(pstTask: PSTTask, folderPath: string[]): PstTaskDto {
+  private async extractTaskData(pstTask: PSTTask, folderPath: string[]): Promise<PstTaskDto> {
     const title = PstUtils.sanitizeTaskTitle(pstTask.subject);
     const category = PstUtils.extractCategoryFromFolderPath(folderPath);
     const dueDate = PstUtils.formatDateToISOString(pstTask.taskDueDate);
     const completed = PstUtils.mapTaskStatusToCompleted(pstTask.taskStatus);
     const dateCompleted = completed ? PstUtils.formatDateToISOString(pstTask.taskDateCompleted) : undefined;
 
-    // TODO:
-    // Here the PST task body should be accessed and processed as needed.
-
-    // Debug logging for category extraction
+    // DEBUG logging
     if (this.verbose) {
       this.debug(`Task "${title}" - Folder path: [${folderPath.join(' > ')}] → Category: "${category || '(empty)'}"`);
     }
 
-    return new PstTaskDto({
+    // Build initial DTO
+    const dto = new PstTaskDto({
       title,
       category,
       dueDate,
@@ -334,55 +310,234 @@ export class PstTaskExportService {
       originalTaskStatus: pstTask.taskStatus,
       percentComplete: pstTask.percentComplete
     });
+
+    // ---------------- RTF BODY PROCESSING ----------------
+    try {
+      // Try multiple possible properties for RTF body provided by PST library
+      let rtfBuffer: Buffer | undefined = undefined;
+
+      if ((pstTask as any).bodyRtfBuffer && Buffer.isBuffer((pstTask as any).bodyRtfBuffer)) {
+        rtfBuffer = (pstTask as any).bodyRtfBuffer;
+      } else if ((pstTask as any).bodyRTF && typeof (pstTask as any).bodyRTF === 'string') {
+        rtfBuffer = Buffer.from((pstTask as any).bodyRTF, 'utf8');
+      } else if ((pstTask as any).bodyRtf && typeof (pstTask as any).bodyRtf === 'string') {
+        rtfBuffer = Buffer.from((pstTask as any).bodyRtf, 'utf8');
+      } else if ((pstTask as any).rtf && typeof (pstTask as any).rtf === 'string') {
+        rtfBuffer = Buffer.from((pstTask as any).rtf, 'utf8');
+      } else if (typeof (pstTask as any).getRtf === 'function') {
+        try {
+          const maybe = (pstTask as any).getRtf();
+          if (maybe) {
+            rtfBuffer = Buffer.isBuffer(maybe) ? maybe : Buffer.from(String(maybe), 'utf8');
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      if (rtfBuffer && rtfBuffer.length > 0) {
+        const rtfText = rtfBuffer.toString('utf8');
+        const segments = this.rtfService.splitRtfIntoPosts(rtfText);
+
+        const tempTaskId = `${this.sanitizeForFilename(title || 'task')}_${Date.now()}`;
+
+        const posts: Array<{ description: string; attachments: AttachmentMeta[] }> = [];
+
+        for (let i = 0; i < segments.length; i++) {
+          const html = await this.rtfService.convertRtfStringToHtml(tempTaskId, i, segments[i]);
+          posts.push({ description: html, attachments: [] });
+        }
+
+        // Attach posts to DTO
+        // We add posts directly to the dto. If PstTaskDto doesn't include posts, this will add it dynamically.
+        (dto as any).posts = posts;
+      } else {
+        // No RTF found: attach empty post to keep consistent shape
+        (dto as any).posts = [{ description: '', attachments: [] }];
+      }
+    } catch (err: any) {
+      this.debug(`RTF processing failed for task "${title}": ${err.message}`);
+      (dto as any).posts = [{ description: '', attachments: [] }];
+    }
+
+    // ---------------- ATTACHMENTS EXTRACTION (raw) ----------------
+    try {
+      const rawAttachments: Array<{ fileName: string; data: Buffer }> = [];
+
+      // Best-effort: detect attachments array or method on pstTask
+      const possibleAttachments = (pstTask as any).attachments || (pstTask as any).attachmentsList || null;
+      if (Array.isArray(possibleAttachments) && possibleAttachments.length > 0) {
+        for (let i = 0; i < possibleAttachments.length; i++) {
+          const a = possibleAttachments[i];
+          const fileName =
+            a.fileName ||
+            a.longFileName ||
+            a.displayName ||
+            a.name ||
+            `attachment_${i}`;
+
+          let data: Buffer | undefined;
+          if (Buffer.isBuffer(a.data)) {
+            data = a.data;
+          } else if (a.data && typeof a.data === 'string') {
+            // base64 or text
+            // try base64 decode, else utf8
+            try {
+              data = Buffer.from(a.data, 'base64');
+            } catch {
+              data = Buffer.from(a.data, 'utf8');
+            }
+          } else if (typeof a.getData === 'function') {
+            try {
+              const out = a.getData();
+              data = Buffer.isBuffer(out) ? out : Buffer.from(String(out), 'utf8');
+            } catch {
+              // ignore
+            }
+          } else if (a.raw && Buffer.isBuffer(a.raw)) {
+            data = a.raw;
+          }
+
+          if (data) {
+            rawAttachments.push({ fileName, data });
+          }
+        }
+      } else if (typeof (pstTask as any).getAttachments === 'function') {
+        // some libraries expose a getter
+        try {
+          const arr = (pstTask as any).getAttachments();
+          if (Array.isArray(arr)) {
+            for (let i = 0; i < arr.length; i++) {
+              const a = arr[i];
+              const fileName = a.fileName || a.name || `attachment_${i}`;
+              let data: Buffer | undefined;
+              if (Buffer.isBuffer(a.data)) data = a.data;
+              else if (a.content && typeof a.content === 'string') {
+                try {
+                  data = Buffer.from(a.content, 'base64');
+                } catch {
+                  data = Buffer.from(a.content, 'utf8');
+                }
+              } else if (typeof a.getData === 'function') {
+                const out = a.getData();
+                data = Buffer.isBuffer(out) ? out : Buffer.from(String(out), 'utf8');
+              }
+              if (data) rawAttachments.push({ fileName, data });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Attach raw attachments array to DTO for saveTask to persist to disk
+      if (rawAttachments.length > 0) {
+        (dto as any)._attachmentsRaw = rawAttachments;
+      }
+    } catch (err: any) {
+      this.debug(`Attachment extraction failed for task "${title}": ${err.message}`);
+      // don't throw; attachments can be optional
+    }
+
+    return dto;
   }
 
   /**
    * Saves a single task to the file system
    * Format: /data/[PST_FILENAME_WITHOUT_EXTENSION]/[SANITIZED_TASK_CATEGORY]/[SANITIZED_TASK_TITLE].json
+   * This function now also persists attachments present on dto._attachmentsRaw and updates posts accordingly
    */
   private async saveTask(pstTaskDto: PstTaskDto): Promise<void> {
     try {
       // Get PST filename without extension
       const pstBaseName = path.basename(this.currentPstFilePath, '.pst');
-      
+
       // Sanitize category and title for filesystem
       const sanitizedCategory = this.sanitizeForFilename(pstTaskDto.category || 'Uncategorized');
       const sanitizedTitle = this.sanitizeForFilename(pstTaskDto.title);
-      
+
       // Build directory path: /data/[PST_FILENAME]/[CATEGORY]/
       const baseDir = path.join(process.cwd(), 'data', pstBaseName, sanitizedCategory);
-      
+
       // Create directory if it doesn't exist
       if (!fs.existsSync(baseDir)) {
         fs.mkdirSync(baseDir, { recursive: true });
         this.debug(`Created directory: ${baseDir}`);
       }
-      
+
+      // If DTO has raw attachments, persist them into a attachments subfolder
+      const attachmentsMeta: AttachmentMeta[] = [];
+      const rawAttachments = (pstTaskDto as any)._attachmentsRaw as Array<{ fileName: string; data: Buffer }> | undefined;
+
+      if (Array.isArray(rawAttachments) && rawAttachments.length > 0) {
+        const attachmentsDirName = `${sanitizedTitle}_attachments`;
+        const attachmentsDir = path.join(baseDir, attachmentsDirName);
+        if (!fs.existsSync(attachmentsDir)) fs.mkdirSync(attachmentsDir, { recursive: true });
+
+        for (let i = 0; i < rawAttachments.length; i++) {
+          const att = rawAttachments[i];
+          const safeFileName = this.sanitizeForFilename(att.fileName || `attachment_${i}`);
+          // Keep extension if present in original name
+          const ext = path.extname(att.fileName || '') || '';
+          const finalName = `${safeFileName}${ext}`;
+          const filePath = path.join(attachmentsDir, finalName);
+
+          // Ensure unique file name
+          let uniquePath = filePath;
+          let counter = 1;
+          while (fs.existsSync(uniquePath)) {
+            uniquePath = path.join(attachmentsDir, `${safeFileName}_${counter}${ext}`);
+            counter++;
+            if (counter > 1000) break;
+          }
+
+          fs.writeFileSync(uniquePath, att.data);
+
+          attachmentsMeta.push({
+            title: finalName,
+            fileName: finalName,
+            fileExtension: ext.replace('.', ''),
+            filePath: uniquePath,
+            base64Data: att.data.toString('base64')
+          });
+        }
+      }
+
+      // Map attachments into posts: preserve order. If mapping info is not available,
+      // attach all attachments to first post. If no posts exist, create one.
+      const posts = (pstTaskDto as any).posts as Array<{ description: string; attachments: AttachmentMeta[] }> | undefined;
+      if (posts && posts.length > 0) {
+        if (attachmentsMeta.length > 0) {
+          // Simple default mapping: push all attachments into first post's attachments
+          posts[0].attachments = posts[0].attachments ? posts[0].attachments.concat(attachmentsMeta) : attachmentsMeta;
+        }
+      } else {
+        // No posts present: create a default post with attachments
+        (pstTaskDto as any).posts = [{ description: '', attachments: attachmentsMeta }];
+      }
+
       // Build full file path with duplicate handling
       const filename = this.getUniqueFilename(baseDir, sanitizedTitle, '.json');
       const fullPath = path.join(baseDir, filename);
-      
+
       // Serialize DTO to JSON
       const jsonContent = JSON.stringify(pstTaskDto, null, 2);
-      
+
       // Write to file
       fs.writeFileSync(fullPath, jsonContent, 'utf8');
-      
+
       this.debug(`Task saved to: ${fullPath}`);
-      
+
     } catch (error: any) {
       throw new Error(`Failed to save task to file system: ${error.message}`);
     }
   }
 
-  /**
-   * Cleans up the output folder for the current PST file
-   */
   private async cleanupOutputFolder(): Promise<void> {
     try {
       const pstBaseName = path.basename(this.currentPstFilePath, '.pst');
       const outputDir = path.join(process.cwd(), 'data', pstBaseName);
-      
+
       if (fs.existsSync(outputDir)) {
         this.debug(`Cleaning up existing output folder: ${outputDir}`);
         fs.rmSync(outputDir, { recursive: true, force: true });
@@ -394,56 +549,43 @@ export class PstTaskExportService {
     }
   }
 
-  /**
-   * Gets a unique filename by adding suffixes if the file already exists
-   */
   private getUniqueFilename(directory: string, baseName: string, extension: string): string {
     let filename = `${baseName}${extension}`;
     let fullPath = path.join(directory, filename);
     let counter = 1;
-    
-    // Check if file exists and add suffix if needed
+
     while (fs.existsSync(fullPath)) {
       filename = `${baseName}_${counter}${extension}`;
       fullPath = path.join(directory, filename);
       counter++;
-      
-      // Safety check to prevent infinite loop
+
       if (counter > 1000) {
         this.error(`Too many duplicate files for base name: ${baseName}`);
         filename = `${baseName}_${Date.now()}${extension}`;
         break;
       }
     }
-    
+
     if (counter > 1) {
       this.debug(`File already exists, using unique filename: ${filename}`);
     }
-    
+
     return filename;
   }
 
-  /**
-   * Sanitizes a string to be safe for use as a filename or directory name
-   */
   private sanitizeForFilename(input: string): string {
     if (!input || input.trim().length === 0) {
       return 'Untitled';
     }
-    
+
     return input
       .trim()
-      // Replace invalid filename characters with underscore
       .replace(/[<>:"/\\|?*]/g, '_')
-      // Replace multiple spaces with single underscore
       .replace(/\s+/g, '_')
-      // Remove leading/trailing dots and spaces
       .replace(/^[.\s]+|[.\s]+$/g, '')
-      // Limit length to prevent filesystem issues
       .substring(0, 200)
-      // Ensure we don't end with a dot
       .replace(/\.+$/, '')
-      // Fallback if empty after sanitization
       || 'Sanitized_Name';
   }
 }
+export default PstTaskExportService;

@@ -24,13 +24,17 @@
   "author": "Tobias Graf",
   "dependencies": {
     "commander": "^11.1.0",
-    "pst-extractor": "^1.11.0"
+    "pst-extractor": "^1.11.0",
+    "rtf-converter": "^0.1.22"
   },
   "devDependencies": {
-    "@types/node": "^20.9.0",
-    "typescript": "^5.2.2",
-    "ts-node": "^10.9.1",
-    "rimraf": "^5.0.5"
+    "@types/fs-extra": "^11.0.4",
+    "@types/node": "^20.19.25",
+    "jest": "^30.2.0",
+    "rimraf": "^5.0.5",
+    "ts-jest": "^29.4.5",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": ">=16.0.0"
